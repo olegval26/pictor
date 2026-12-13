@@ -51,7 +51,7 @@ class ArchiveFlowTest(unittest.IsolatedAsyncioTestCase):
         with (
             patch.multiple(pictor, ARCHIVE_CHANNEL_ID=chat["id"], ALLOWED_USER_IDS={10}),
             patch.object(type(bot), "__call__", AsyncMock(side_effect=telegram_api)) as outgoing,
-            patch.object(pictor, "analyze_photo", AsyncMock(side_effect=[TimeoutError(), ["space"]])),
+            patch.object(pictor, "analyze_photo", AsyncMock(side_effect=[TimeoutError(), TimeoutError(), TimeoutError(), ["space"]])),
         ):
             pictor.init_db()
             await feed(1, channel_post=photo)
@@ -64,12 +64,26 @@ class ArchiveFlowTest(unittest.IsolatedAsyncioTestCase):
             pictor.init_db()
             manual = await search(2, "орбита")
             self.assertEqual([x.photo_file_id for x in manual.results], ["sample-file"])
-            await feed(3, callback_query={
-                "id": "retry", "from": operator, "chat_instance": "synthetic", "data": retry,
-                "message": {"message_id": 13, "date": date, "chat": chat, "text": "Status"},
-            })
+            def retry_event(attempt, displayed):
+                return {
+                    "id": f"retry-{attempt}", "from": operator,
+                    "chat_instance": "synthetic", "data": retry,
+                    "message": {"message_id": 13, "date": date, "chat": chat, "text": displayed},
+                }
+
+            for attempt in (3, 4):
+                await feed(attempt, callback_query=retry_event(attempt, reply.text))
+            # The original archive status is the only warning, even after
+            # successive failures. The same row can still be retried.
+            self.assertEqual(sum(isinstance(call.args[0], SendMessage)
+                                 for call in outgoing.call_args_list), 1)
+            self.assertIn("ИИ-теги не добавились", reply.text)
+            await feed(5, callback_query=retry_event(5, reply.text))
             edited = outgoing.call_args.args[0]
             self.assertIsInstance(edited, EditMessageText)
+            self.assertEqual(edited.message_id, 13)
+            self.assertNotIn("не добавились", edited.text)
+            self.assertIn("ИИ-теги добавлены", edited.text)
             self.assertNotIn("retry_ai:", str(edited.reply_markup))
-            merged = await search(4, "space орбита")
+            merged = await search(6, "space орбита")
             self.assertEqual([x.photo_file_id for x in merged.results], ["sample-file"])

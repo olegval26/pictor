@@ -303,11 +303,8 @@ async def handle_retry_callback(callback: CallbackQuery):
             )
     except Exception as error:
         logging.warning("Не удалось завершить повторный анализ: %s", type(error).__name__)
-        try:
-            # Leave the saved photo and its retry button in place.
-            await callback.message.reply("Не удалось завершить повторный анализ. Запись осталась в архиве.")
-        except Exception:
-            pass
+        # The existing archive status already shows that AI tags are pending.
+        # Keep its retry button and do not send a new channel message.
     finally:
         retrying_records.discard(row_id)
 
@@ -386,8 +383,9 @@ async def handle_tag_reply(message: Message):
 
         keyboard = archive_keyboard(row_id, pending)
 
+        pending_notice = "⚠️ ИИ-теги пока не добавлены.\n" if pending else ""
         new_reply_text = (
-            f"✅ Теги обновлены.\n"
+            f"{pending_notice}✅ Теги обновлены.\n"
             f"🏷 <b>Актуальные теги:</b> {tag_preview(final_tags_str)}"
         )
 

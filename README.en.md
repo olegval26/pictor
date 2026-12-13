@@ -109,7 +109,7 @@ Pictor will index photos from this channel only. Only the listed users can searc
 
 ## Upgrading an existing bot
 
-Stop the running process. From its working directory, take a separate backup of `.env` and the SQLite index (`bot_images.db` and its `-wal` / `-shm` companion files, if present). Don’t add these copies to Git. Start the new version from the same directory: it adds missing columns automatically. Search for an old tag and post a test photo. To roll back, stop the bot and restore the previous code and the complete backup.
+From the bot's working directory, run `python backup_archive.py ~/pictor-before-upgrade.sqlite`. This creates a checked SQLite snapshot including committed WAL changes, without stopping the bot. Use `--source /path/to/bot_images.db` for a different source. Existing backup files are never overwritten. Keep a separate copy of `.env` and do not commit either copy. Stop the bot before upgrading, then launch the new version from the same directory to add missing columns automatically. Check an existing tag and upload a test photo. To roll back, stop the bot, restore the previous code, and replace the whole SQLite index with the backup. Do not leave `-wal` or `-shm` files from another version beside the restored database.
 
 ## Running the tests
 

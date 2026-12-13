@@ -466,7 +466,15 @@ async def inline_query_handler(inline_query: InlineQuery):
         await inline_query.answer([], cache_time=0, is_personal=True)
         return
     query = inline_query.query.strip().lower()
-    results_db = []
+    offset = getattr(inline_query, "offset", "")
+    if offset and not re.fullmatch(r"[1-9][0-9]{0,18}", offset):
+        await inline_query.answer([], cache_time=0, is_personal=True)
+        return
+    before = int(offset) if offset else None
+    if before is not None and before > 2**63 - 1:
+        await inline_query.answer([], cache_time=0, is_personal=True)
+        return
+    page_size = 50 if query else 10
 
     try:
         with sqlite3.connect('bot_images.db') as conn:
@@ -481,10 +489,13 @@ async def inline_query_handler(inline_query: InlineQuery):
                 literal = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 conditions.append("tags LIKE ? ESCAPE '\\'")
                 params.append(f"%{literal}%")
+            if before is not None:
+                conditions.append("id < ?")
+                params.append(before)
             where = " WHERE " + " AND ".join(conditions) if conditions else ""
-            params.append(50 if query else 10)
+            params.append(page_size + 1)
             cursor.execute(
-                "SELECT file_id FROM images" + where + " ORDER BY id DESC LIMIT ?", params
+                "SELECT id, file_id FROM images" + where + " ORDER BY id DESC LIMIT ?", params
             )
             results_db = cursor.fetchall()
             
@@ -492,16 +503,17 @@ async def inline_query_handler(inline_query: InlineQuery):
         logging.error(f"Ошибка при поиске в БД: {e}")
         return
 
+    page = results_db[:page_size]
     results = [
-        InlineQueryResultCachedPhoto(
-            id=str(idx),
-            photo_file_id=file_id
-        ) for idx, (file_id,) in enumerate(results_db)
+        InlineQueryResultCachedPhoto(id=str(row_id), photo_file_id=file_id)
+        for row_id, file_id in page
     ]
+    next_offset = str(page[-1][0]) if len(results_db) > page_size else ""
 
     try:
         await inline_query.answer(
-            results, cache_time=0 if ARCHIVE_CHANNEL_ID is not None else 10, is_personal=True
+            results, cache_time=0 if ARCHIVE_CHANNEL_ID is not None else 10,
+            is_personal=True, **({"next_offset": next_offset} if next_offset else {})
         )
     except Exception as e:
          logging.error(f"Ошибка при отправке инлайн-ответа: {e}")

@@ -86,7 +86,7 @@ If the service has its own SDK or an incompatible API, replace the model call an
 | Symptom | What to check |
 | --- | --- |
 | No reply to a photo | Is the script running? Can the bot post? Was the photo posted in the channel after startup? Old posts aren’t indexed |
-| Groq error | Check your key, rate limits, and [Qwen 3.8 27B](https://console.groq.com/docs/vision) availability. A failed API call leaves the photo unindexed; repost it after fixing the error |
+| Groq error | Check your key, rate limits, and [Qwen 3.8 27B](https://console.groq.com/docs/vision) availability. If the API fails, your photo and manual tags stay in the archive. Add tags with the button; untagged photos appear in recent results |
 | No inline results | Check `/setinline`, the bot username, and the channel reply with tags. Run only one process per token |
 | Port 3000 is in use | The built-in health endpoint binds to `0.0.0.0:3000`. Free the port or change it in `telegram.py`; you don’t need to expose it to the internet |
 

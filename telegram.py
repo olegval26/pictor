@@ -5,6 +5,7 @@ import sqlite3
 import os
 import base64
 import re
+from html import escape
 from dotenv import load_dotenv
 
 from aiogram import Bot, Dispatcher, F
@@ -96,124 +97,113 @@ def init_db():
 # ОБРАБОТЧИКИ СОБЫТИЙ (ХЕНДЛЕРЫ)
 # =====================================================================
 
+def save_photo_tags(file_id, new_tags, *, create=False, expected_id=None):
+    """Merge tags without replacing earlier ones or reviving a deleted row."""
+    with sqlite3.connect("bot_images.db") as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if create:
+            conn.execute(
+                "INSERT INTO images (file_id, tags) VALUES (?, '') "
+                "ON CONFLICT(file_id) DO NOTHING",
+                (file_id,),
+            )
+        row = conn.execute(
+            "SELECT id, tags FROM images WHERE file_id = ?", (file_id,)
+        ).fetchone()
+        if row is None or (expected_id is not None and row[0] != expected_id):
+            return None
+        row_id, stored_tags = row
+        old_tags = [tag.strip() for tag in (stored_tags or "").split(",") if tag.strip()]
+        combined = ", ".join(dict.fromkeys(old_tags + new_tags))
+        if combined != stored_tags:
+            conn.execute("UPDATE images SET tags = ? WHERE id = ?", (combined, row_id))
+        return row_id, combined
+
+
+async def analyze_photo(file_id):
+    file_info = await bot.get_file(file_id)
+    downloaded = await bot.download_file(file_info.file_path)
+    photo = base64.b64encode(downloaded.read()).decode("ascii")
+    response = await api_client.chat.completions.create(
+        model=MODEL_NAME,
+        extra_body={"reasoning_effort": "none"},
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": USER_PROMPT},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{photo}"}},
+                ],
+            },
+        ],
+    )
+    content = (response.choices[0].message.content or "").lower()
+    tags = [tag.strip() for tag in content.split(",") if tag.strip()]
+    if not tags:
+        raise ValueError("Vision service returned no tags")
+    return tags
+
+
 @dp.channel_post(F.photo)
 async def handle_channel_photo(message: Message):
-    """
-    Обработчик новых постов с фото в канале.
-    Выполняет скачивание, анализ через Groq API, сохранение в БД и добавление кнопок управления.
-    """
+    file_id = message.photo[-1].file_id
+    manual_tags = re.sub(r"[#\n,]", " ", message.caption or "").lower().split()
+
     try:
-        # 1. Извлекаем file_id фотографии в максимальном разрешении
-        photo = message.photo[-1]
-        file_id = photo.file_id
-        
-        # 2. Извлекаем ручные теги из подписи к фото (caption)
-        manual_tags = []
-        if message.caption:
-            clean_caption = re.sub(r'[#\n]', ' ', message.caption).lower()
-            manual_tags = [tag.strip() for tag in clean_caption.replace(',', ' ').split() if tag.strip()]
+        # Commit before the first network call so a timeout cannot lose the photo.
+        row_id, final_tags = save_photo_tags(file_id, manual_tags, create=True)
+    except sqlite3.Error:
+        logging.exception("Не удалось сохранить фото в SQLite")
+        await message.reply("❌ Не удалось сохранить фото в архив. Проверьте базу и повторите.")
+        return
 
-        logging.info(f"Получено новое фото: {file_id}. Ручные теги: {manual_tags}. Начинаю загрузку...")
+    ai_tags = []
+    try:
+        ai_tags = await analyze_photo(file_id)
+    except Exception as error:
+        # Provider errors can contain details that should not be sent to a channel.
+        logging.warning("Фото сохранено без новых ИИ-тегов: %s", type(error).__name__)
 
-        # 3. Скачиваем фото и кодируем в base64
-        file_info = await bot.get_file(file_id)
-        downloaded_file = await bot.download_file(file_info.file_path)
-        
-        image_bytes = downloaded_file.read()
-        base64_image = base64.b64encode(image_bytes).decode('utf-8')
-        
-        logging.info("Фото закодировано. Отправка запроса к Groq API...")
-
-        # 4. Формируем запрос согласно спецификации OpenAI Vision
-        response = await api_client.chat.completions.create(
-            model=MODEL_NAME,
-            extra_body={"reasoning_effort": "none"},
-            messages=[
-                {
-                    "role": "system",
-                    "content": SYSTEM_PROMPT
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text", 
-                            "text": USER_PROMPT
-                        },
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": f"data:image/jpeg;base64,{base64_image}"
-                            }
-                        }
-                    ]
-                }
-            ]
-        )
-        
-        # 5. Извлекаем ответ модели и подготавливаем массивы
-        ai_tags_raw = response.choices[0].message.content.strip().lower()
-        ai_tags = [tag.strip() for tag in ai_tags_raw.split(',') if tag.strip()]
-        logging.info(f"Получены теги от ИИ: {ai_tags}")
-
-        # 6. Операция объединения множеств с сохранением хронологического порядка
-        combined_tags = list(dict.fromkeys(manual_tags + ai_tags))
-        final_tags_str = ", ".join(combined_tags)
-
-        row_id = None
-        # 7. Сохраняем file_id и итоговые теги в БД, получаем ID записи
-        with sqlite3.connect('bot_images.db') as conn:
-            cursor = conn.cursor()
-            cursor.execute('''
-                INSERT INTO images (file_id, tags) 
-                VALUES (?, ?)
-                ON CONFLICT(file_id) DO UPDATE SET tags=excluded.tags
-            ''', (file_id, final_tags_str))
-            
-            # Извлекаем присвоенный ID для формирования безопасного callback_data
-            cursor.execute("SELECT id FROM images WHERE file_id = ?", (file_id,))
-            row_id = cursor.fetchone()[0]
-            conn.commit()
-            
-        logging.info(f"Данные успешно сохранены в БД. ID записи: {row_id}")
-
-        # 8. Формируем расширенную клавиатуру (добавлены кнопки дополнения и завершения)
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text="➕ Дописать теги", callback_data=f"add_tags:{row_id}"),
-                InlineKeyboardButton(text="✅ Завершить", callback_data=f"finish:{row_id}")
-            ],
-            [InlineKeyboardButton(text="🗑 Удалить запись", callback_data=f"del_img:{row_id}")]
-        ])
-
-        # 9. Уведомляем канал об успешной обработке
-        reply_text = "✅ Изображение успешно проанализировано.\n"
-        if manual_tags:
-            reply_text += f"👤 <b>Заданные теги:</b> {', '.join(manual_tags)}\n"
-        reply_text += f"🤖 <b>ИИ-теги:</b> {', '.join(ai_tags)}\n"
-        reply_text += f"🏷 <b>Сохраненные теги:</b> {final_tags_str}"
-
-        sent_message = await message.reply(reply_text, parse_mode="HTML", reply_markup=keyboard)
-        
-        # 10. Сохраняем координаты сообщения бота (chat_id и message_id) для возможности его изменения
-        with sqlite3.connect('bot_images.db') as conn:
-            conn.execute("UPDATE images SET chat_id = ?, bot_message_id = ? WHERE id = ?",
-                         (sent_message.chat.id, sent_message.message_id, row_id))
-            conn.commit()
-
-    except Exception as e:
-        # Логирование в стандартный поток вывода (STDOUT)
-        logging.error(f"Ошибка при обработке фото из канала: {e}")
-        
-        # Трансляция ошибки в интерфейс канала с защитой от вторичных отказов
+    if ai_tags:
         try:
-            error_text = (
-                f"❌ <b>Сбой обработки изображения</b>\n"
-                f"Системное исключение:\n<pre>{str(e)}</pre>"
+            updated = save_photo_tags(file_id, ai_tags, expected_id=row_id)
+        except sqlite3.Error:
+            logging.exception("Не удалось сохранить ИИ-теги в SQLite")
+            ai_tags = []
+        else:
+            if updated is None:
+                return
+            _, final_tags = updated
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="➕ Дописать теги", callback_data=f"add_tags:{row_id}"),
+            InlineKeyboardButton(text="✅ Завершить", callback_data=f"finish:{row_id}"),
+        ],
+        [InlineKeyboardButton(text="🗑 Удалить запись", callback_data=f"del_img:{row_id}")],
+    ])
+    if ai_tags:
+        status = "✅ Изображение сохранено и проанализировано."
+    else:
+        status = "⚠️ Фото сохранено. ИИ-теги не добавились, но теги можно дописать вручную."
+    if final_tags:
+        summary = f"🏷 <b>Теги в архиве:</b> {escape(final_tags)}"
+    else:
+        summary = "Без тегов фото доступно в недавних: введите имя бота без запроса."
+
+    try:
+        sent_message = await message.reply(
+            f"{status}\n{summary}", parse_mode="HTML", reply_markup=keyboard
+        )
+        with sqlite3.connect("bot_images.db") as conn:
+            conn.execute(
+                "UPDATE images SET chat_id = ?, bot_message_id = ? WHERE id = ?",
+                (sent_message.chat.id, sent_message.message_id, row_id),
             )
-            await message.reply(error_text, parse_mode="HTML")
-        except Exception as notify_error:
-            logging.error(f"Сбой при отправке уведомления об ошибке в канал: {notify_error}")
+    except Exception as error:
+        logging.warning("Фото сохранено, но ответ в канал не записан: %s", type(error).__name__)
+
 
 @dp.callback_query(F.data.startswith("add_tags:"))
 async def handle_add_tags_callback(callback: CallbackQuery):
@@ -262,6 +252,7 @@ async def handle_tag_reply(message: Message):
 
     try:
         with sqlite3.connect('bot_images.db') as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
             cursor.execute("SELECT tags, chat_id, bot_message_id FROM images WHERE id = ?", (row_id,))
             result = cursor.fetchone()
@@ -290,8 +281,8 @@ async def handle_tag_reply(message: Message):
         ])
 
         new_reply_text = (
-            f"✅ Изображение успешно проанализировано и дополнено.\n"
-            f"🏷 <b>Актуальные теги:</b> {final_tags_str}"
+            f"✅ Теги обновлены.\n"
+            f"🏷 <b>Актуальные теги:</b> {escape(final_tags_str)}"
         )
 
         # Мутация изначального сообщения бота с обновленными тегами

@@ -26,9 +26,10 @@ _RU_ENDINGS = (
 class VisionTags(list):
     """Keep the internal tag-list contract while carrying an optional description."""
 
-    def __init__(self, tags, description=""):
+    def __init__(self, tags, description="", web_clues=()):
         super().__init__(tags)
         self.description = description
+        self.web_clues = web_clues
 
 
 def parse_vision_response(content):
@@ -38,6 +39,7 @@ def parse_vision_response(content):
         if first.strip().casefold() in {"```", "```json"}:
             raw = rest[:-3].strip()
     note = ""
+    clues = ()
     if raw.startswith(("{", "[")):
         parsed = json.loads(raw)
         if not isinstance(parsed, dict):
@@ -49,6 +51,7 @@ def parse_vision_response(content):
             raise ValueError("Vision response tags must be a list")
         tags = [part.strip().lower() for tag in raw_tags if isinstance(tag, str)
                 for part in tag.split(",") if part.strip()]
+        clues = parsed.get("web_clues", ())
         description = parsed.get("description")
         if isinstance(description, str):
             note = " ".join(description.split())[:DESCRIPTION_LIMIT].strip()
@@ -56,7 +59,7 @@ def parse_vision_response(content):
         tags = [tag.strip().lower() for tag in raw.split(",") if tag.strip()]
     if not tags:
         raise ValueError("Vision service returned no tags")
-    return VisionTags(tags, note)
+    return VisionTags(tags, note, clues)
 
 
 def _words(text):

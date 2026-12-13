@@ -88,6 +88,19 @@ Replace the example URL, key, and model ID with your provider’s values. Use th
 - **Possible duplicates:** when a new photo resembles a recent one in the same channel, the bot links to the earlier post. Resizing, recompression and minor cropping can still match. The bot never deletes or merges either entry automatically.
 - Older entries stay searchable by their saved tags. The bot does not download and reanalyze the archive in bulk: descriptions and similarity fingerprints are added as photos are processed.
 
+## Optional internet lookup
+
+Both features are **off by default** and require a [private archive](#private-archive). In the local `.env`, add only the keys for providers you want to use:
+
+| Setting | What it does |
+| --- | --- |
+| `PICTOR_BRAVE_API_KEY` | [Brave Search API](https://api-dashboard.search.brave.com/documentation/services/web-search). After saving a photo, Pictor can look for short public text clues such as a title, caption or logo. It does not send the photo, the uploader's caption, or inline Telegram search queries to Brave. The model checks excerpts from at least two different sites. Corroborated tags are indexed and their links are available through **Sources**. |
+| `PICTOR_TINEYE_API_KEY` | [TinEye API](https://help.tineye.com/article/169-purchasing-search-bundles). **Find by image** asks for confirmation before sending a copy to TinEye. It links to possible copies but does not infer a person's name from visual similarity or automatically tag a reverse match. |
+
+An artist or author can become a tag when both excerpts explicitly credit them for the work identified by textual clues. Visual resemblance alone never establishes someone’s name.
+
+Keep automatic lookup off for sensitive photos: clue filtering cannot guarantee all private details are excluded. API calls may incur charges. Missing keys, timeouts and ambiguous results do not interrupt ordinary photo saving and analysis. Pictor does not send the old archive in bulk.
+
 ## Private archive
 
 For an archive that isn’t meant for everyone, set **both** variables in `.env`, using your own numeric IDs:

@@ -4,6 +4,8 @@ import logging
 import sqlite3
 import os
 import base64
+import json
+import time
 import re
 from contextlib import closing
 from html import escape
@@ -12,6 +14,9 @@ from pictor_duplicates import DuplicateProbe, index_photo_and_find_duplicate, in
 from dotenv import load_dotenv
 from pictor_config import load_settings
 from pictor_search import parse_vision_response, search_rows
+from pictor_lookup_store import init_lookup_index, lookup_record, save_web_evidence, save_reverse_sources
+from pictor_web import corroborate_web_search, public_search_clues
+from pictor_reverse import find_image_sources
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, InlineQuery, InlineQueryResultCachedPhoto, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
@@ -44,6 +49,12 @@ api_client = None
 dp = Dispatcher()
 retrying_records = set()
 duplicate_probe = ContextVar("duplicate_probe", default=None)
+web_tasks = {}
+reverse_prompts = {}
+reverse_in_flight = set()
+MAX_LOOKUPS = 4
+REVERSE_PROMPT_TTL = 180
+MAX_REVERSE_DOWNLOAD = 6 * 1024 * 1024
 
 # =====================================================================
 # ОПТИМИЗИРОВАННЫЕ ПРОМПТЫ ДЛЯ ИИ
@@ -100,6 +111,7 @@ def init_db():
                     cursor.execute(f"ALTER TABLE images ADD COLUMN {name} {declaration}")
 
             init_duplicate_index(conn)
+            init_lookup_index(conn)
             conn.commit()
         logging.info("База данных успешно инициализирована.")
     except sqlite3.Error:
@@ -170,11 +182,19 @@ async def fetch_vision_tags(file_id):
         {"extra_body": {"reasoning_effort": settings.reasoning_effort}}
         if settings.reasoning_effort else {}
     )
+    system_prompt = SYSTEM_PROMPT
+    if settings.brave_key and ARCHIVE_CHANNEL_ID is not None:
+        system_prompt += (
+            ' Дополнительно поле web_clues: массив до трёх коротких фраз, дословно '
+            'прочитанных на явно публичном артефакте (название, подпись, логотип, автор). '
+            'Не угадывай имена по лицу. Не включай личные данные, номера, адреса, '
+            'логины, ссылки, секреты или переписку. Если надёжных зацепок нет, верни [].'
+        )
     response = await api_client.chat.completions.create(
         model=MODEL_NAME,
         **provider_options,
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": [
@@ -203,6 +223,10 @@ def archive_keyboard(row_id, pending=False):
     ]]
     if pending:
         rows.append([InlineKeyboardButton(text="🔁 Повторить ИИ-теги", callback_data=f"retry_ai:{row_id}")])
+    if ARCHIVE_CHANNEL_ID is not None and settings.brave_key:
+        rows.append([InlineKeyboardButton(text="🔗 Источники", callback_data=f"web_sources:{row_id}")])
+    if ARCHIVE_CHANNEL_ID is not None and settings.tineye_key:
+        rows.append([InlineKeyboardButton(text="🔎 Найти по картинке", callback_data=f"reverse_ask:{row_id}")])
     rows.append([InlineKeyboardButton(text="🗑 Удалить запись", callback_data=f"del_img:{row_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -222,6 +246,197 @@ async def allow_archive_button(callback):
         return True
     await callback.answer("Нет доступа к архиву.", show_alert=True)
     return False
+
+
+def _external_client():
+    return httpx.AsyncClient(proxy=PROXY_URL, trust_env=False, follow_redirects=False)
+
+
+async def _web_lookup(row_id, chat_id, file_id, query):
+    try:
+        # Keep paid external work bounded and independent of photo archiving.
+        async with _external_client() as client:
+            confirmed = await corroborate_web_search(
+                client, settings.brave_key, api_client, MODEL_NAME, query,
+            )
+        await asyncio.to_thread(save_web_evidence, row_id, chat_id, file_id, confirmed)
+    except Exception as error:
+        logging.warning("Не удалось проверить источник: %s", type(error).__name__)
+    finally:
+        web_tasks.pop((chat_id, row_id), None)
+
+
+def schedule_web_lookup(row_id, chat_id, file_id, vision):
+    key = (chat_id, row_id)
+    if (
+        ARCHIVE_CHANNEL_ID is None or chat_id != ARCHIVE_CHANNEL_ID or not settings.brave_key
+        or key in web_tasks or len(web_tasks) >= MAX_LOOKUPS
+    ):
+        return
+    query = public_search_clues(getattr(vision, "web_clues", ()))
+    if not query:
+        return
+    try:
+        current = lookup_record(row_id, chat_id)
+    except sqlite3.Error:
+        return
+    if not current or current[0] != file_id or current[1] is not None:
+        return
+    web_tasks[key] = asyncio.create_task(_web_lookup(row_id, chat_id, file_id, query))
+
+
+def _bound_archive_row(callback):
+    if callback.message is None:
+        return None
+    try:
+        row_id = int(callback.data.split(":", 1)[1])
+        row = lookup_record(row_id, callback.message.chat.id, callback.message.message_id)
+        return (row_id, row) if row else None
+    except (ValueError, sqlite3.Error, IndexError):
+        return None
+
+
+def _links(urls):
+    return "\n".join(f'<a href="{escape(url, quote=True)}">Источник {i}</a>'
+                      for i, url in enumerate(urls, 1))
+
+
+@dp.callback_query(F.data.startswith("web_sources:"))
+async def handle_web_sources(callback: CallbackQuery):
+    if ARCHIVE_CHANNEL_ID is None or not settings.brave_key or not await allow_archive_button(callback):
+        return
+    bound = _bound_archive_row(callback)
+    if not bound:
+        await callback.answer("Запись недоступна.", show_alert=True)
+        return
+    encoded = bound[1][1]
+    result = json.loads(encoded) if encoded else []
+    if not result:
+        await callback.answer("Подтверждённых источников пока нет.", show_alert=True)
+        return
+    await callback.answer()
+    lines = [f'<b>{escape(result_item["tag"])}</b>\n{_links(result_item["sources"])}'
+             for result_item in result]
+    await callback.message.reply(
+        "🔗 <b>Теги, подтверждённые в интернете</b>\n" + "\n\n".join(lines),
+        parse_mode="HTML", disable_web_page_preview=True,
+    )
+
+
+@dp.callback_query(F.data.startswith("reverse_ask:"))
+async def handle_reverse_ask(callback: CallbackQuery):
+    if ARCHIVE_CHANNEL_ID is None or not settings.tineye_key or not await allow_archive_button(callback):
+        return
+    bound = _bound_archive_row(callback)
+    if not bound:
+        await callback.answer("Запись недоступна.", show_alert=True)
+        return
+    row_id, row = bound
+    if row[2] is not None:
+        urls = json.loads(row[2])
+        if not urls:
+            await callback.answer("TinEye не нашёл копий.", show_alert=True)
+            return
+        await callback.answer()
+        await callback.message.reply(
+            "🔗 Найденные копии:\n" + _links(urls), parse_mode="HTML", disable_web_page_preview=True,
+        )
+        return
+    chat_id = callback.message.chat.id
+    marker = (chat_id, row_id)
+    if marker in reverse_prompts:
+        if reverse_prompts[marker][-1] > time.monotonic():
+            await callback.answer("Подтверждение уже показано.")
+            return
+        reverse_prompts.pop(marker, None)
+    if marker in reverse_in_flight or len(reverse_in_flight) >= MAX_LOOKUPS:
+        await callback.answer("Поиск уже выполняется или очередь занята.")
+        return
+    now = time.monotonic()
+    for stale, prompt in list(reverse_prompts.items()):
+        if prompt[-1] <= now:
+            reverse_prompts.pop(stale, None)
+    if len(reverse_prompts) >= MAX_LOOKUPS:
+        await callback.answer("Очередь подтверждений занята.")
+        return
+    # Reserve the slot before awaits to prevent two simultaneous prompts.
+    reverse_prompts[marker] = (None, callback.from_user.id, callback.message.message_id,
+                               now + REVERSE_PROMPT_TTL)
+    try:
+        await callback.answer()
+        prompt = await callback.message.reply(
+            "Отправить копию этого фото в TinEye? Поиск может расходовать лимит API. "
+            "Только копии в интернете, без определения личности.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="Отправить фото в TinEye", callback_data=f"reverse_go:{row_id}"),
+            ]]),
+        )
+        reverse_prompts[marker] = (prompt.message_id, callback.from_user.id, callback.message.message_id,
+                                   now + REVERSE_PROMPT_TTL)
+    except Exception:
+        reverse_prompts.pop(marker, None)
+        raise
+
+
+@dp.callback_query(F.data.startswith("reverse_go:"))
+async def handle_reverse_confirm(callback: CallbackQuery):
+    if ARCHIVE_CHANNEL_ID is None or not settings.tineye_key or not await allow_archive_button(callback):
+        return
+    try:
+        row_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Подтверждение недоступно.", show_alert=True)
+        return
+    chat_id = callback.message.chat.id
+    marker = (chat_id, row_id)
+    confirm = reverse_prompts.get(marker)
+    if (
+        not confirm or confirm[:2] != (callback.message.message_id, callback.from_user.id)
+        or confirm[-1] <= time.monotonic()
+    ):
+        await callback.answer("Подтверждение недействительно или истекло.", show_alert=True)
+        return
+    if marker in reverse_in_flight or len(reverse_in_flight) >= MAX_LOOKUPS:
+        await callback.answer("Поиск уже выполняется или очередь занята.")
+        return
+    reverse_prompts.pop(marker, None)
+    reverse_in_flight.add(marker)
+    try:
+        await callback.answer("Ищу копии.")
+        row = lookup_record(row_id, chat_id, confirm[2])
+        if not row:
+            await callback.message.edit_text("Запись больше недоступна.", reply_markup=None)
+            return
+        file_id = row[0]
+        if row[2] is not None:
+            urls = json.loads(row[2])
+        else:
+            async with asyncio.timeout(35):
+                info = await bot.get_file(file_id)
+                if (info.file_size or 0) > MAX_REVERSE_DOWNLOAD:
+                    raise ValueError("Oversize")
+                downloaded = await bot.download_file(info.file_path)
+                data = downloaded.read(MAX_REVERSE_DOWNLOAD + 1)
+                if len(data) > MAX_REVERSE_DOWNLOAD:
+                    raise ValueError("Oversize")
+                if not lookup_record(row_id, chat_id, confirm[2]):
+                    await callback.message.edit_text("Запись больше недоступна.", reply_markup=None)
+                    return
+                async with _external_client() as client:
+                    urls = await find_image_sources(client, settings.tineye_key, data)
+            if not save_reverse_sources(row_id, chat_id, file_id, urls):
+                await callback.message.edit_text("Запись больше недоступна.", reply_markup=None)
+                return
+        body = "🔗 <b>Возможные копии в интернете</b>\n" + _links(urls) if urls else "TinEye не нашёл копий."
+        await callback.message.edit_text(body, parse_mode="HTML", reply_markup=None, disable_web_page_preview=True)
+    except Exception as error:
+        logging.warning("Обратный поиск не завершён: %s", type(error).__name__)
+        try:
+            await callback.message.edit_text("Не удалось найти копии. Фото в архиве не изменилось.", reply_markup=None)
+        except Exception:
+            pass
+    finally:
+        reverse_in_flight.discard(marker)
 
 
 @dp.channel_post(F.photo)
@@ -269,6 +484,7 @@ async def handle_channel_photo(message: Message):
             if updated is None:
                 return
             _, final_tags, pending = updated
+            schedule_web_lookup(row_id, chat_id, file_id, ai_tags)
 
     keyboard = archive_keyboard(row_id, pending)
     if ai_tags:
@@ -339,6 +555,7 @@ async def handle_retry_callback(callback: CallbackQuery):
         updated = save_photo_tags(row[0], tags, expected_id=row_id, vision_done=True)
         if updated is not None:
             _, final_tags, pending = updated
+            schedule_web_lookup(row_id, callback.message.chat.id, row[0], tags)
             notice = probe.notice() if probe is not None else ""
             await callback.message.edit_text(
                 f"✅ ИИ-теги добавлены.\n🏷 <b>Теги в архиве:</b> {tag_preview(final_tags)}{notice}",

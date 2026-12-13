@@ -17,6 +17,8 @@ class Settings:
     proxy_url: str | None
     archive_channel_id: int | None
     allowed_user_ids: frozenset[int]
+    brave_key: str | None = None
+    tineye_key: str | None = None
 
 
 def load_settings(env):
@@ -69,6 +71,13 @@ def load_settings(env):
         if not (-(2**52) < archive_channel < 0 and all(0 < value < 2**52 for value in allowed_users)):
             raise ValueError("Invalid Telegram channel or user ID")
 
+    brave_key = get("PICTOR_BRAVE_API_KEY") or None
+    tineye_key = get("PICTOR_TINEYE_API_KEY") or None
+    if (brave_key or tineye_key) and archive_channel is None:
+        raise ValueError("Internet lookups require a private Pictor archive")
+    if len(brave_key or "") > 512 or len(tineye_key or "") > 512:
+        raise ValueError("Invalid internet lookup API key")
+
     return Settings(
         bot_token=bot_token,
         api_key=api_key,
@@ -78,4 +87,6 @@ def load_settings(env):
         proxy_url=get("PROXY_URL") or None,
         archive_channel_id=archive_channel,
         allowed_user_ids=allowed_users,
+        brave_key=brave_key,
+        tineye_key=tineye_key,
     )

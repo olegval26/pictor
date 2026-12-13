@@ -82,6 +82,12 @@ PICTOR_VISION_MODEL=your-vision-model
 
 Replace the example URL, key, and model ID with your provider’s values. Use the **base URL**, without `/chat/completions`. Pictor never falls back to the Groq key for a custom URL. Leave `PICTOR_REASONING_EFFORT` unset unless your provider calls for it. APIs with a different request format still require adapting [`telegram.py`](telegram.py). The selected provider receives photos for analysis.
 
+## Description search and similar photos
+
+- **Search:** after successful analysis, the bot saves a short description alongside tags. For example, `где кот на подоконике` (“where is the cat on the windowsill”, with a typo) can match a Russian description of a cat on a windowsill, even without those tags. Exact tag matches come first, followed by description and typo-tolerant matches among recent entries. The search query itself is not sent to an AI provider.
+- **Possible duplicates:** when a new photo resembles a recent one in the same channel, the bot links to the earlier post. Resizing, recompression and minor cropping can still match. The bot never deletes or merges either entry automatically.
+- Older entries stay searchable by their saved tags. The bot does not download and reanalyze the archive in bulk: descriptions and similarity fingerprints are added as photos are processed.
+
 ## Private archive
 
 For an archive that isn’t meant for everyone, set **both** variables in `.env`, using your own numeric IDs:

@@ -4,3 +4,4 @@ aiohttp-socks>=0.10,<1
 httpx[socks]>=0.28,<1
 openai>=1.55.3,<3
 python-dotenv>=1,<2
+Pillow>=11,<14

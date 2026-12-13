@@ -157,6 +157,15 @@ async def analyze_photo(file_id):
     return tags
 
 
+def tag_preview(tags):
+    """Keep Telegram status messages short without truncating searchable tags."""
+    # Telegram counts text after formatting; 1,600 code points use at most
+    # 3,200 UTF-16 units, leaving ample room for the status and markup.
+    if len(tags) > 1600:
+        tags = tags[:1600].rstrip() + "…"
+    return escape(tags)
+
+
 def archive_keyboard(row_id, pending=False):
     rows = [[
         InlineKeyboardButton(text="➕ Дописать теги", callback_data=f"add_tags:{row_id}"),
@@ -229,7 +238,7 @@ async def handle_channel_photo(message: Message):
     else:
         status = "⚠️ Фото сохранено. ИИ-теги не добавились. Их можно дописать вручную."
     if final_tags:
-        summary = f"🏷 <b>Теги в архиве:</b> {escape(final_tags)}"
+        summary = f"🏷 <b>Теги в архиве:</b> {tag_preview(final_tags)}"
     else:
         summary = "Без тегов фото доступно в недавних: введите имя бота без запроса."
 
@@ -279,7 +288,7 @@ async def handle_retry_callback(callback: CallbackQuery):
         if updated is not None:
             _, final_tags, pending = updated
             await callback.message.edit_text(
-                f"✅ ИИ-теги добавлены.\n🏷 <b>Теги в архиве:</b> {escape(final_tags)}",
+                f"✅ ИИ-теги добавлены.\n🏷 <b>Теги в архиве:</b> {tag_preview(final_tags)}",
                 parse_mode="HTML",
                 reply_markup=archive_keyboard(row_id, pending),
             )
@@ -370,7 +379,7 @@ async def handle_tag_reply(message: Message):
 
         new_reply_text = (
             f"✅ Теги обновлены.\n"
-            f"🏷 <b>Актуальные теги:</b> {escape(final_tags_str)}"
+            f"🏷 <b>Актуальные теги:</b> {tag_preview(final_tags_str)}"
         )
 
         # Мутация изначального сообщения бота с обновленными тегами

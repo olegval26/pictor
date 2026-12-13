@@ -131,6 +131,19 @@ class PhotoIndexTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows(), [])
         msg.reply.assert_not_awaited()
 
+    async def test_long_tags_are_truncated_only_in_telegram_not_sqlite(self):
+        full = "😀" * 2500 + "<tail-marker>"
+        self.create.return_value = vision_response(full)
+        msg = self.photo()
+        await pictor.handle_channel_photo(msg)
+        self.assertIn(full, self.rows()[0][1])
+        self.assertEqual((await self.find("<tail-marker>"))[0].photo_file_id, "photo-id")
+        shown = msg.reply.call_args.args[0]
+        self.assertLess(len(shown.encode("utf-16-le")) // 2, 4096)
+        self.assertIn("…", shown)
+        self.assertNotIn("tail-marker", shown)
+        self.assertIsNotNone(msg.reply.call_args.kwargs["reply_markup"])
+
     async def test_database_failure_does_not_report_saved_photo(self):
         with patch.object(pictor, "save_photo_tags", side_effect=sqlite3.OperationalError):
             msg = self.photo()

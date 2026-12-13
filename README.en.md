@@ -25,7 +25,7 @@ Post an image in a channel. Find it by tag right from a chat.</p>
 
 1. Post a photo in a Telegram channel. Add your own tags in the caption if you like, for example `#cat #space`.
 2. The bot sends the photo to Groq. The model suggests Russian and English tags, which the bot combines with yours.
-3. SQLite stores the tags and Telegram file ID, not the image itself. In any chat, type `@your_bot_username cat` and pick a result. An empty query shows the latest photos.
+3. SQLite stores the tags and Telegram file ID, not the image itself. In any chat, type `@your_bot_username cat` and pick a result. You can search for multiple words, such as `cat space`: the bot looks for photos that match every word across their tags. An empty query shows the latest photos.
 
 ## Quick start
 
@@ -70,29 +70,53 @@ python telegram.py
 2. Wait for the bot to post its tags. In Saved Messages, type `@your_bot_username pictortest` and pick the photo. Don’t send the query as a regular message.
 3. To try manual edits, click “Дописать теги” (Add tags) and reply to the bot’s prompt **in the channel itself**, not its discussion group. The bot UI is currently in Russian.
 
-## Can I use another API?
+## Use another API without editing code
 
-**Yes. Groq is the default, not a requirement.** If the provider offers OpenAI-compatible `chat.completions` and accepts images via `image_url`, you can keep the Telegram and SQLite code as-is:
+Groq is the default. To use a provider that offers OpenAI-compatible `chat.completions` with image input via `image_url`, set these options in your local `.env`:
 
-1. In [`telegram.py`](telegram.py), change `base_url` **in both** `AsyncOpenAI` calls in `main()` to the provider’s documented base URL (usually ending in `/v1`, without `/chat/completions`).
-2. Set `MODEL_NAME` to an image-capable model ID. Put the new provider’s key in `GROQ_API_KEY` in your local `.env`: that’s the current variable name, not a restriction on which provider’s key you can use.
-3. Check the image format: the bot currently sends a JPEG as a `data:image/jpeg;base64,…` URL. Adapt the request if your API doesn’t accept data URLs. Remove `extra_body={"reasoning_effort": "none"}` if the provider doesn’t support it.
-4. Restart the bot and repeat the Quick Start check with one new photo and a unique tag.
+```dotenv
+PICTOR_API_BASE_URL=https://example.com/v1
+PICTOR_API_KEY=your-provider-key
+PICTOR_VISION_MODEL=your-vision-model
+```
 
-If the service has its own SDK or an incompatible API, replace the model call and convert its response to a comma-separated tag list. Changing the key alone won’t work in that case.
+Replace the example URL, key, and model ID with your provider’s values. Use the **base URL**, without `/chat/completions`. Pictor never falls back to the Groq key for a custom URL. Leave `PICTOR_REASONING_EFFORT` unset unless your provider calls for it. APIs with a different request format still require adapting [`telegram.py`](telegram.py). The selected provider receives photos for analysis.
+
+## Private archive
+
+For an archive that isn’t meant for everyone, set **both** variables in `.env`, using your own numeric IDs:
+
+```dotenv
+PICTOR_ARCHIVE_CHANNEL_ID=-1001234567890
+PICTOR_ALLOWED_USER_IDS=123456789,987654321
+```
+
+Pictor will index photos from this channel only. Only the listed users can search or use the buttons. The bot refuses to start if you set only one variable. Existing rows from other channels, or with no recorded channel, won’t appear in results. This does not revoke access to previously shared photos.
 
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
-| No reply to a photo | Is the script running? Can the bot post? Was the photo posted in the channel after startup? Old posts aren’t indexed |
-| Groq error | Check your key, rate limits, and [Qwen 3.8 27B](https://console.groq.com/docs/vision) availability. If the API fails, your photo and manual tags stay in the archive. Add tags with the button; untagged photos appear in recent results |
+| No reply to a photo | Is the script running? Can the bot post? Was the photo posted after the bot joined the channel? Restarts keep pending Telegram updates but do not backfill channel history |
+| Groq error | Check your key, rate limits, and [Qwen 3.8 27B](https://console.groq.com/docs/vision) availability. If the API fails, your photo and manual tags stay in the archive. Use the retry button (“Повторить ИИ-теги”) or add tags manually. Untagged photos appear in recent results |
 | No inline results | Check `/setinline`, the bot username, and the channel reply with tags. Run only one process per token |
 | Port 3000 is in use | The built-in health endpoint binds to `0.0.0.0:3000`. Free the port or change it in `telegram.py`; you don’t need to expose it to the internet |
 
 ## Privacy and data
 
+- Without private mode, anyone who knows the bot username can search the archive.
 - Never publish `.env`, logs, or a `bot_images.db` with real data. To migrate the index, stop the bot before copying the SQLite file. Telegram file IDs are bot-specific; switching to a new bot means indexing the photos again.
-- **A private channel doesn’t make search private.** This version has no inline user allowlist: people who know the bot username can retrieve indexed photos. Don’t use it for personal or restricted content. The photos themselves are sent to Groq for analysis.
+
+## Upgrading an existing bot
+
+Stop the running process. From its working directory, take a separate backup of `.env` and the SQLite index (`bot_images.db` and its `-wal` / `-shm` companion files, if present). Don’t add these copies to Git. Start the new version from the same directory: it adds missing columns automatically. Search for an old tag and post a test photo. To roll back, stop the bot and restore the previous code and the complete backup.
+
+## Running the tests
+
+After installing the dependencies, run the tests without real API keys, a Telegram channel, or Groq:
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 <p align="center"><sub>Built by <a href="https://github.com/olegval26">@olegval26</a> · Python · Telegram · SQLite</sub></p>

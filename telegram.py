@@ -7,6 +7,7 @@ import base64
 import re
 from html import escape
 from dotenv import load_dotenv
+from pictor_config import load_settings
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, InlineQuery, InlineQueryResultCachedPhoto, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
@@ -22,12 +23,12 @@ import httpx
 # Загрузка переменных из системного окружения
 load_dotenv()
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-PROXY_URL = os.getenv("PROXY_URL")
-
-if not BOT_TOKEN or not GROQ_API_KEY:
-    raise ValueError("Критическая ошибка: Ключи API не найдены в файле .env")
+settings = load_settings(os.environ)
+BOT_TOKEN = settings.bot_token
+PROXY_URL = settings.proxy_url
+MODEL_NAME = settings.model
+ARCHIVE_CHANNEL_ID = settings.archive_channel_id
+ALLOWED_USER_IDS = settings.allowed_user_ids
 
 # Настройка логирования для контроля выполнения скрипта
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -36,10 +37,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 bot = None
 api_client = None
 
-# Модель: Qwen 3.8 27B
-MODEL_NAME = "qwen/qwen3.8-27b"
-
 dp = Dispatcher()
+retrying_records = set()
 
 # =====================================================================
 # ОПТИМИЗИРОВАННЫЕ ПРОМПТЫ ДЛЯ ИИ
@@ -75,58 +74,71 @@ def init_db():
                     file_id TEXT UNIQUE,
                     tags TEXT,
                     chat_id INTEGER,
-                    bot_message_id INTEGER
+                    bot_message_id INTEGER,
+                    vision_pending INTEGER NOT NULL DEFAULT 0
                 )
             ''')
             
-            # Блок миграции DDL для существующих таблиц
-            try:
-                cursor.execute("ALTER TABLE images ADD COLUMN chat_id INTEGER")
-                cursor.execute("ALTER TABLE images ADD COLUMN bot_message_id INTEGER")
-            except sqlite3.OperationalError:
-                # Исключение игнорируется, если колонки уже были добавлены ранее
-                pass
-                
+            columns = {row[1] for row in cursor.execute("PRAGMA table_info(images)")}
+            for name, declaration in (
+                ("chat_id", "INTEGER"),
+                ("bot_message_id", "INTEGER"),
+                ("vision_pending", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in columns:
+                    cursor.execute(f"ALTER TABLE images ADD COLUMN {name} {declaration}")
+
             conn.commit()
         logging.info("База данных успешно инициализирована.")
-    except Exception as e:
-        logging.error(f"Ошибка при инициализации базы данных: {e}")
+    except sqlite3.Error:
+        logging.exception("Ошибка при инициализации базы данных")
+        raise
 
 
 # =====================================================================
 # ОБРАБОТЧИКИ СОБЫТИЙ (ХЕНДЛЕРЫ)
 # =====================================================================
 
-def save_photo_tags(file_id, new_tags, *, create=False, expected_id=None):
+def save_photo_tags(file_id, new_tags, *, create=False, expected_id=None, vision_done=False):
     """Merge tags without replacing earlier ones or reviving a deleted row."""
     with sqlite3.connect("bot_images.db") as conn:
         conn.execute("BEGIN IMMEDIATE")
         if create:
             conn.execute(
-                "INSERT INTO images (file_id, tags) VALUES (?, '') "
+                "INSERT INTO images (file_id, tags, chat_id, vision_pending) VALUES (?, '', ?, 1) "
                 "ON CONFLICT(file_id) DO NOTHING",
-                (file_id,),
+                (file_id, ARCHIVE_CHANNEL_ID),
             )
         row = conn.execute(
-            "SELECT id, tags FROM images WHERE file_id = ?", (file_id,)
+            "SELECT id, tags, chat_id, vision_pending FROM images WHERE file_id = ?", (file_id,)
         ).fetchone()
         if row is None or (expected_id is not None and row[0] != expected_id):
             return None
-        row_id, stored_tags = row
+        row_id, stored_tags, stored_chat, was_pending = row
+        if ARCHIVE_CHANNEL_ID is not None and stored_chat != ARCHIVE_CHANNEL_ID:
+            return None
         old_tags = [tag.strip() for tag in (stored_tags or "").split(",") if tag.strip()]
         combined = ", ".join(dict.fromkeys(old_tags + new_tags))
-        if combined != stored_tags:
-            conn.execute("UPDATE images SET tags = ? WHERE id = ?", (combined, row_id))
-        return row_id, combined
+        pending = bool(was_pending and not vision_done)
+        if combined != stored_tags or pending != bool(was_pending):
+            conn.execute(
+                "UPDATE images SET tags = ?, vision_pending = ? WHERE id = ?",
+                (combined, int(pending), row_id),
+            )
+        return row_id, combined, pending
 
 
 async def analyze_photo(file_id):
     file_info = await bot.get_file(file_id)
     downloaded = await bot.download_file(file_info.file_path)
     photo = base64.b64encode(downloaded.read()).decode("ascii")
+    provider_options = (
+        {"extra_body": {"reasoning_effort": settings.reasoning_effort}}
+        if settings.reasoning_effort else {}
+    )
     response = await api_client.chat.completions.create(
         model=MODEL_NAME,
-        extra_body={"reasoning_effort": "none"},
+        **provider_options,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {
@@ -145,18 +157,53 @@ async def analyze_photo(file_id):
     return tags
 
 
+def archive_keyboard(row_id, pending=False):
+    rows = [[
+        InlineKeyboardButton(text="➕ Дописать теги", callback_data=f"add_tags:{row_id}"),
+        InlineKeyboardButton(text="✅ Завершить", callback_data=f"finish:{row_id}"),
+    ]]
+    if pending:
+        rows.append([InlineKeyboardButton(text="🔁 Повторить ИИ-теги", callback_data=f"retry_ai:{row_id}")])
+    rows.append([InlineKeyboardButton(text="🗑 Удалить запись", callback_data=f"del_img:{row_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def channel_is_allowed(chat_id):
+    return ARCHIVE_CHANNEL_ID is None or chat_id == ARCHIVE_CHANNEL_ID
+
+
+async def allow_archive_button(callback):
+    if ARCHIVE_CHANNEL_ID is None:
+        return True
+    if (
+        callback.from_user.id in ALLOWED_USER_IDS
+        and callback.message is not None
+        and channel_is_allowed(callback.message.chat.id)
+    ):
+        return True
+    await callback.answer("Нет доступа к архиву.", show_alert=True)
+    return False
+
+
 @dp.channel_post(F.photo)
 async def handle_channel_photo(message: Message):
+    if ARCHIVE_CHANNEL_ID is not None and not channel_is_allowed(message.chat.id):
+        return
     file_id = message.photo[-1].file_id
     manual_tags = re.sub(r"[#\n,]", " ", message.caption or "").lower().split()
 
     try:
         # Commit before the first network call so a timeout cannot lose the photo.
-        row_id, final_tags = save_photo_tags(file_id, manual_tags, create=True)
+        saved = save_photo_tags(file_id, manual_tags, create=True)
     except sqlite3.Error:
         logging.exception("Не удалось сохранить фото в SQLite")
         await message.reply("❌ Не удалось сохранить фото в архив. Проверьте базу и повторите.")
         return
+
+    if saved is None:
+        await message.reply("Эта запись принадлежит другому архиву и не была изменена.")
+        return
+    row_id, final_tags, pending = saved
 
     ai_tags = []
     try:
@@ -167,26 +214,20 @@ async def handle_channel_photo(message: Message):
 
     if ai_tags:
         try:
-            updated = save_photo_tags(file_id, ai_tags, expected_id=row_id)
+            updated = save_photo_tags(file_id, ai_tags, expected_id=row_id, vision_done=True)
         except sqlite3.Error:
             logging.exception("Не удалось сохранить ИИ-теги в SQLite")
             ai_tags = []
         else:
             if updated is None:
                 return
-            _, final_tags = updated
+            _, final_tags, pending = updated
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="➕ Дописать теги", callback_data=f"add_tags:{row_id}"),
-            InlineKeyboardButton(text="✅ Завершить", callback_data=f"finish:{row_id}"),
-        ],
-        [InlineKeyboardButton(text="🗑 Удалить запись", callback_data=f"del_img:{row_id}")],
-    ])
+    keyboard = archive_keyboard(row_id, pending)
     if ai_tags:
         status = "✅ Изображение сохранено и проанализировано."
     else:
-        status = "⚠️ Фото сохранено. ИИ-теги не добавились, но теги можно дописать вручную."
+        status = "⚠️ Фото сохранено. ИИ-теги не добавились. Их можно дописать вручную."
     if final_tags:
         summary = f"🏷 <b>Теги в архиве:</b> {escape(final_tags)}"
     else:
@@ -205,12 +246,62 @@ async def handle_channel_photo(message: Message):
         logging.warning("Фото сохранено, но ответ в канал не записан: %s", type(error).__name__)
 
 
+@dp.callback_query(F.data.startswith("retry_ai:"))
+async def handle_retry_callback(callback: CallbackQuery):
+    if not await allow_archive_button(callback):
+        return
+    if callback.message is None:
+        await callback.answer("Сообщение недоступно.", show_alert=True)
+        return
+    try:
+        row_id = int(callback.data.split(":", 1)[1])
+        with sqlite3.connect("bot_images.db") as conn:
+            row = conn.execute(
+                "SELECT file_id FROM images WHERE id = ? AND chat_id = ? "
+                "AND bot_message_id = ? AND vision_pending = 1",
+                (row_id, callback.message.chat.id, callback.message.message_id),
+            ).fetchone()
+    except (ValueError, sqlite3.Error):
+        await callback.answer("Не удалось прочитать запись.", show_alert=True)
+        return
+    if row is None:
+        await callback.answer("Повтор для этой записи недоступен.", show_alert=True)
+        return
+    if row_id in retrying_records:
+        await callback.answer("Анализ уже выполняется.")
+        return
+
+    retrying_records.add(row_id)
+    try:
+        await callback.answer("Повторяю анализ.")
+        tags = await analyze_photo(row[0])
+        updated = save_photo_tags(row[0], tags, expected_id=row_id, vision_done=True)
+        if updated is not None:
+            _, final_tags, pending = updated
+            await callback.message.edit_text(
+                f"✅ ИИ-теги добавлены.\n🏷 <b>Теги в архиве:</b> {escape(final_tags)}",
+                parse_mode="HTML",
+                reply_markup=archive_keyboard(row_id, pending),
+            )
+    except Exception as error:
+        logging.warning("Не удалось завершить повторный анализ: %s", type(error).__name__)
+        try:
+            # Leave the saved photo and its retry button in place.
+            await callback.message.reply("Не удалось завершить повторный анализ. Запись осталась в архиве.")
+        except Exception:
+            pass
+    finally:
+        retrying_records.discard(row_id)
+
+
 @dp.callback_query(F.data.startswith("add_tags:"))
 async def handle_add_tags_callback(callback: CallbackQuery):
     """
     Обработчик нажатия на кнопку добавления тегов.
     Реализует паттерн Stateless-запроса через Reply-контекст.
     """
+    if not await allow_archive_button(callback):
+        return
     try:
         row_id = int(callback.data.split(":")[1])
         # Формируем сообщение с внедренным состоянием (ID записи скрыт спойлером)
@@ -231,6 +322,8 @@ async def handle_tag_reply(message: Message):
     Обработчик текстовых ответов в канале.
     Перехватывает ручные вводы, объединяет множества тегов и обновляет БД.
     """
+    if ARCHIVE_CHANNEL_ID is not None and not channel_is_allowed(message.chat.id):
+        return
     replied_text = message.reply_to_message.text
     if not replied_text or "Системный ID записи: #" not in replied_text:
         return
@@ -254,13 +347,15 @@ async def handle_tag_reply(message: Message):
         with sqlite3.connect('bot_images.db') as conn:
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
-            cursor.execute("SELECT tags, chat_id, bot_message_id FROM images WHERE id = ?", (row_id,))
+            cursor.execute("SELECT tags, chat_id, bot_message_id, vision_pending FROM images WHERE id = ?", (row_id,))
             result = cursor.fetchone()
 
             if not result:
                 return
 
-            existing_tags_str, chat_id, bot_message_id = result
+            existing_tags_str, chat_id, bot_message_id, pending = result
+            if not channel_is_allowed(chat_id):
+                return
             existing_tags = [t.strip() for t in existing_tags_str.split(',') if t.strip()]
 
             # Операция объединения с сохранением порядка (алгоритмическая детерминированность)
@@ -271,14 +366,7 @@ async def handle_tag_reply(message: Message):
             cursor.execute("UPDATE images SET tags = ? WHERE id = ?", (final_tags_str, row_id))
             conn.commit()
 
-        # Восстановление клавиатуры
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text="➕ Дописать теги", callback_data=f"add_tags:{row_id}"),
-                InlineKeyboardButton(text="✅ Завершить", callback_data=f"finish:{row_id}")
-            ],
-            [InlineKeyboardButton(text="🗑 Удалить запись", callback_data=f"del_img:{row_id}")]
-        ])
+        keyboard = archive_keyboard(row_id, pending)
 
         new_reply_text = (
             f"✅ Теги обновлены.\n"
@@ -308,14 +396,26 @@ async def handle_delete_callback(callback: CallbackQuery):
     Извлекает ID записи из callback_data, выполняет SQL-запрос DELETE 
     и удаляет связанные сообщения из канала.
     """
+    if not await allow_archive_button(callback):
+        return
     try:
         # Извлекаем ID записи из строки формата "del_img:123"
         record_id = int(callback.data.split(":")[1])
         
         with sqlite3.connect('bot_images.db') as conn:
             cursor = conn.cursor()
-            cursor.execute("DELETE FROM images WHERE id = ?", (record_id,))
-            conn.commit()
+            if ARCHIVE_CHANNEL_ID is None:
+                cursor.execute("DELETE FROM images WHERE id = ?", (record_id,))
+            else:
+                cursor.execute(
+                    "DELETE FROM images WHERE id = ? AND chat_id = ?",
+                    (record_id, ARCHIVE_CHANNEL_ID),
+                )
+            deleted = cursor.rowcount
+
+        if deleted == 0:
+            await callback.answer("Запись не найдена.", show_alert=True)
+            return
             
         logging.info(f"Запись ID {record_id} успешно удалена из БД по запросу пользователя.")
         
@@ -346,6 +446,8 @@ async def handle_finish_callback(callback: CallbackQuery):
     Обработчик кнопки завершения. 
     Удаляет inline-клавиатуру, фиксируя итоговое состояние поста (Read-Only).
     """
+    if not await allow_archive_button(callback):
+        return
     try:
         # Снимаем клавиатуру для предотвращения дальнейших мутаций
         await callback.message.edit_reply_markup(reply_markup=None)
@@ -360,6 +462,9 @@ async def inline_query_handler(inline_query: InlineQuery):
     """
     Обработчик инлайн-запросов для поиска фото по тегам.
     """
+    if ARCHIVE_CHANNEL_ID is not None and inline_query.from_user.id not in ALLOWED_USER_IDS:
+        await inline_query.answer([], cache_time=0, is_personal=True)
+        return
     query = inline_query.query.strip().lower()
     results_db = []
 
@@ -367,14 +472,20 @@ async def inline_query_handler(inline_query: InlineQuery):
         with sqlite3.connect('bot_images.db') as conn:
             cursor = conn.cursor()
             
-            if not query:
-                cursor.execute("SELECT file_id FROM images ORDER BY id DESC LIMIT 10")
-            else:
-                search_pattern = f"%{query}%"
-                cursor.execute(
-                    "SELECT file_id FROM images WHERE tags LIKE ? ORDER BY id DESC LIMIT 50", 
-                    (search_pattern,)
-                )
+            conditions, params = [], []
+            if ARCHIVE_CHANNEL_ID is not None:
+                conditions.append("chat_id = ?")
+                params.append(ARCHIVE_CHANNEL_ID)
+            # Match every word, regardless of tag order, and treat % and _ literally.
+            for term in query.split():
+                literal = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                conditions.append("tags LIKE ? ESCAPE '\\'")
+                params.append(f"%{literal}%")
+            where = " WHERE " + " AND ".join(conditions) if conditions else ""
+            params.append(50 if query else 10)
+            cursor.execute(
+                "SELECT file_id FROM images" + where + " ORDER BY id DESC LIMIT ?", params
+            )
             results_db = cursor.fetchall()
             
     except Exception as e:
@@ -389,7 +500,9 @@ async def inline_query_handler(inline_query: InlineQuery):
     ]
 
     try:
-        await inline_query.answer(results, cache_time=10, is_personal=True)
+        await inline_query.answer(
+            results, cache_time=0 if ARCHIVE_CHANNEL_ID is not None else 10, is_personal=True
+        )
     except Exception as e:
          logging.error(f"Ошибка при отправке инлайн-ответа: {e}")
 
@@ -399,22 +512,25 @@ async def inline_query_handler(inline_query: InlineQuery):
 # =====================================================================
 async def main():
     global bot, api_client
-    
+
+    # Don't start polling or report liveness until SQLite is available.
+    init_db()
+
     if PROXY_URL:
         telegram_session = AiohttpSession(proxy=PROXY_URL)
         bot = Bot(token=BOT_TOKEN, session=telegram_session)
         
         proxy_client = httpx.AsyncClient(proxy=PROXY_URL)
         api_client = AsyncOpenAI(
-            base_url="https://api.groq.com/openai/v1",
-            api_key=GROQ_API_KEY,
+            base_url=settings.api_base_url,
+            api_key=settings.api_key,
             http_client=proxy_client
         )
     else:
         bot = Bot(token=BOT_TOKEN)
         api_client = AsyncOpenAI(
-            base_url="https://api.groq.com/openai/v1",
-            api_key=GROQ_API_KEY,
+            base_url=settings.api_base_url,
+            api_key=settings.api_key,
         )
 
     # === БЛОК ДЛЯ ПОДДЕРЖАНИЯ РАБОТЫ НА GLITCH ===
@@ -430,10 +546,10 @@ async def main():
     logging.info("Веб-сервер для пинга успешно запущен на порту 3000")
     # ======================================================================
     
-    init_db()
     logging.info("Запуск бота...")
     
-    await bot.delete_webhook(drop_pending_updates=True)
+    # Switching to polling must not discard posts queued while the bot was offline.
+    await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot)
 
 if __name__ == "__main__":

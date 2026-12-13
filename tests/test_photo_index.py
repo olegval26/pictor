@@ -1,3 +1,4 @@
+import asyncio
 import io
 import os
 import sqlite3
@@ -136,6 +137,115 @@ class PhotoIndexTests(unittest.IsolatedAsyncioTestCase):
             await pictor.handle_channel_photo(msg)
         self.create.assert_not_awaited()
         self.assertIn("Не удалось сохранить", msg.reply.call_args.args[0])
+
+
+    async def test_search_matches_multiple_words_across_tags_in_any_order(self):
+        with sqlite3.connect("bot_images.db") as db:
+            db.executemany("INSERT INTO images (file_id, tags) VALUES (?, ?)", [
+                ("both", "cat, space"),
+                ("one", "cat, garden"),
+            ])
+        self.assertEqual([x.photo_file_id for x in await self.find("SPACE cat")], ["both"])
+        self.assertEqual(await self.find("cat missing"), [])
+
+    async def test_search_treats_wildcards_literally(self):
+        with sqlite3.connect("bot_images.db") as db:
+            db.executemany("INSERT INTO images (file_id, tags) VALUES (?, ?)", [
+                ("escaped", "100%, a_b, slash\\tag"),
+                ("ordinary", "100, axb, slash-tag"),
+            ])
+        for term in ("100%", "a_b", "slash\\tag"):
+            self.assertEqual([x.photo_file_id for x in await self.find(term)], ["escaped"])
+
+    def callback(self, *, chat_id=-100123, message_id=10):
+        return Record(
+            data="retry_ai:1", answer=AsyncMock(), from_user=Record(id=123),
+            message=Record(
+                chat=Record(id=chat_id), message_id=message_id, edit_text=AsyncMock(),
+                reply=AsyncMock(),
+            ),
+        )
+
+    def pending(self):
+        with sqlite3.connect("bot_images.db") as db:
+            return db.execute("SELECT vision_pending FROM images").fetchone()[0]
+
+    async def test_retry_after_failure_updates_same_row_and_removes_button(self):
+        self.create.side_effect = [TimeoutError(), vision_response("cat, sunflower")]
+        photo = self.photo("cat")
+        await pictor.handle_channel_photo(photo)
+        self.assertEqual(self.pending(), 1)
+        self.assertTrue(any(
+            b.callback_data == "retry_ai:1"
+            for row in photo.reply.call_args.kwargs["reply_markup"].inline_keyboard for b in row
+        ))
+        callback = self.callback()
+        await pictor.handle_retry_callback(callback)
+        self.assertEqual(self.rows(), [(1, "cat, sunflower", -100123, 10)])
+        self.assertEqual(self.pending(), 0)
+        edited = callback.message.edit_text.call_args.kwargs["reply_markup"].inline_keyboard
+        self.assertFalse(any(b.callback_data.startswith("retry_ai:") for row in edited for b in row))
+
+    async def test_failed_retry_keeps_pending_and_deduplicates_concurrent_retries(self):
+        self.create.side_effect = TimeoutError
+        await pictor.handle_channel_photo(self.photo("cat"))
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def fail_later(_):
+            entered.set()
+            await release.wait()
+            raise TimeoutError
+
+        with patch.object(pictor, "analyze_photo", side_effect=fail_later) as analyze:
+            callback = self.callback()
+            task = asyncio.create_task(pictor.handle_retry_callback(callback))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                duplicate = self.callback()
+                await pictor.handle_retry_callback(duplicate)
+                self.assertIn("уже выполняется", duplicate.answer.call_args.args[0])
+            finally:
+                release.set()
+                await task
+            analyze.assert_awaited_once()
+        self.assertEqual(self.pending(), 1)
+        self.assertEqual(self.rows()[0][1], "cat")
+        callback.message.edit_text.assert_not_awaited()
+
+    async def test_retry_button_from_another_chat_or_message_does_not_call_ai(self):
+        self.create.side_effect = TimeoutError
+        await pictor.handle_channel_photo(self.photo())
+        self.create.reset_mock()
+        for callback in (self.callback(chat_id=-100876), self.callback(message_id=11)):
+            await pictor.handle_retry_callback(callback)
+            self.assertTrue(callback.answer.call_args.kwargs["show_alert"])
+        self.create.assert_not_awaited()
+
+    async def test_manual_tags_added_while_retry_is_running_are_preserved(self):
+        self.create.side_effect = TimeoutError
+        await pictor.handle_channel_photo(self.photo("cat"))
+
+        async def tag_while_waiting(_):
+            await pictor.handle_tag_reply(Record(
+                text="#manual", message_id=13, chat=Record(id=-100123),
+                reply_to_message=Record(text="Системный ID записи: #1", message_id=12),
+            ))
+            return ["auto"]
+
+        with patch.object(pictor, "analyze_photo", side_effect=tag_while_waiting):
+            await pictor.handle_retry_callback(self.callback())
+        self.assertEqual(self.rows()[0][1], "cat, manual, auto")
+        self.assertEqual(self.pending(), 0)
+
+    def test_existing_database_migration_is_idempotent_and_preserves_rows(self):
+        with sqlite3.connect("bot_images.db") as db:
+            db.execute("DROP TABLE images")
+            db.execute("CREATE TABLE images (id INTEGER PRIMARY KEY, file_id TEXT UNIQUE, tags TEXT, chat_id INTEGER)")
+            db.execute("INSERT INTO images VALUES (8, 'old-file', 'old-tag', -100123)")
+        pictor.init_db()
+        pictor.init_db()
+        self.assertEqual(self.rows(), [(8, "old-tag", -100123, None)])
+        self.assertEqual(self.pending(), 0)
 
 
 if __name__ == "__main__":

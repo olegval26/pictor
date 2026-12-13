@@ -42,7 +42,7 @@ Post an image in a channel. Find it by tag right from a chat.</p>
 On Linux and macOS, including Raspberry Pi OS:
 
 ```bash
-git clone https://github.com/olegval26/pictor-oss.git
+git clone https://github.com/olegval26/pictor.git
 cd pictor
 python3 -m venv .venv
 source .venv/bin/activate

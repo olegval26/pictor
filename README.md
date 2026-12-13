@@ -42,7 +42,7 @@
 Команды для Linux и macOS, в том числе Raspberry Pi OS:
 
 ```bash
-git clone https://github.com/olegval26/pictor-oss.git
+git clone https://github.com/olegval26/pictor.git
 cd pictor
 python3 -m venv .venv
 source .venv/bin/activate

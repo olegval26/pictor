@@ -144,6 +144,27 @@ class PhotoIndexTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("tail-marker", shown)
         self.assertIsNotNone(msg.reply.call_args.kwargs["reply_markup"])
 
+    async def test_stalled_vision_is_cancelled_and_retry_remains_available(self):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def stall(**_kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        self.create.side_effect = stall
+        msg = self.photo()
+        with patch.object(pictor, "PHOTO_ANALYSIS_TIMEOUT", 0.02, create=True):
+            await asyncio.wait_for(pictor.handle_channel_photo(msg), timeout=1)
+        self.assertTrue(started.is_set())
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(self.rows()[0][1], "pictortest")
+        buttons = msg.reply.call_args.kwargs["reply_markup"].inline_keyboard
+        self.assertTrue(any(x.callback_data == "retry_ai:1" for row in buttons for x in row))
+
     async def test_database_failure_does_not_report_saved_photo(self):
         with patch.object(pictor, "save_photo_tags", side_effect=sqlite3.OperationalError):
             msg = self.photo()

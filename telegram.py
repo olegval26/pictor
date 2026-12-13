@@ -128,7 +128,16 @@ def save_photo_tags(file_id, new_tags, *, create=False, expected_id=None, vision
         return row_id, combined, pending
 
 
+PHOTO_ANALYSIS_TIMEOUT = 60
+
+
 async def analyze_photo(file_id):
+    # Bound the entire workflow, including Telegram download and SDK retries.
+    async with asyncio.timeout(PHOTO_ANALYSIS_TIMEOUT):
+        return await fetch_vision_tags(file_id)
+
+
+async def fetch_vision_tags(file_id):
     file_info = await bot.get_file(file_id)
     downloaded = await bot.download_file(file_info.file_path)
     photo = base64.b64encode(downloaded.read()).decode("ascii")
